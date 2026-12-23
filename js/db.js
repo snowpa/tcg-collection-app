@@ -1,6 +1,6 @@
 // IndexedDB の薄いラッパー（外部ライブラリなし）
 const DB_NAME = 'tcg-collection';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 let dbPromise = null;
 
 function open() {
@@ -15,8 +15,15 @@ function open() {
         if (!d.objectStoreNames.contains('meta')) d.createObjectStore('meta', { keyPath: 'key' });
         // photos: 状態写真（容量が大きいのでカード本体とは分けて保存し、必要なときだけ読む）
         if (!d.objectStoreNames.contains('photos')) d.createObjectStore('photos', { keyPath: 'id' });
+        // history: 評価額の履歴（カードごとに1件。カードを削除しても過去の総額のために残す）
+        if (!d.objectStoreNames.contains('history')) d.createObjectStore('history', { keyPath: 'id' });
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        // 別のタブで新しい版が開かれたら、データベースの更新を妨げないよう接続を閉じる
+        req.result.onversionchange = () => { req.result.close(); dbPromise = null; };
+        resolve(req.result);
+      };
+      req.onblocked = () => alert('このアプリの古い版が別のタブで開いています。そのタブを閉じると続行します。');
       req.onerror = () => reject(req.error);
     });
   }

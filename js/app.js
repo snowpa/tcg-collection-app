@@ -3,13 +3,13 @@ import { db } from './db.js';
 import * as G from './google.js';
 import * as P from './parser.js';
 import * as AI from './gemini.js';
-import { lineChart } from './chart.js';
+import { lineChart, chartHtml } from './chart.js';
 import * as CR from './cardrush.js';
 import * as MK from './market.js';
 import { yearFromSetCode, yearFromName, yearFromNameCode } from './sets.js';
 
 // アプリの版（sw.js の CACHE と合わせて更新する。不具合の問い合わせ時に確認用）
-const APP_VERSION = 'v44';
+const APP_VERSION = 'v45';
 
 // ================= 共通ユーティリティ =================
 
@@ -94,6 +94,7 @@ const DEFAULT_SETTINGS = {
   geminiModel: 'gemini-2.5-flash',
   psaPos: 'mid', // PSA の相場の割合の目安のどこを使うか（low / mid / high）
   gradeFee: 9980, // 鑑定候補で差し引く PSA 鑑定の費用（いちばん安いプランの1枚あたり）
+  autoMarket: true, // 週に1回、すべてのカードの相場を自動で取り直す
   sellRate: 70, // 売却概算 = カードラッシュ売値（相場）の何%か
   gameName: 'ポケモンカード',
   autoAi: false,
@@ -167,6 +168,8 @@ const state = {
   crWalk: false, // 選択したカードを順にカードラッシュで照合中
   grading: { q: '', items: [], page: 0, total: 0, loading: false, error: '', sort: 'ratio', includeGraded: false, showLoss: false }, // 鑑定候補
   marketRun: null, // 相場の一括更新の進捗
+  history: new Map(), // 評価額の履歴 { カードID → { id, sig, points, updatedAt } }
+  marketCycle: null, // 週1の取り直し { start: 開始日時, done: 全件終わったか }
   dirty: false,
   localHandle: null,
   syncing: false,
@@ -367,6 +370,86 @@ function newCard(preset = {}) {
   };
 }
 
+// ================= 評価額の履歴 =================
+// points は { 'YYYY-MM-DD': { p: 1枚の評価額（null は評価なし）, q: 枚数, w: 1=ほしいもの } }
+
+const localDay = (iso) => new Date(iso).toLocaleDateString('sv-SE');
+const dayMs = (d) => new Date(`${d}T00:00:00`).getTime();
+const lastPoint = (rec) => { const d = Object.keys(rec?.points || {}).sort().pop(); return d ? rec.points[d] : null; };
+
+// カードの現在の評価額を今日の点として記録する。相場を今日取得した場合と、評価額・枚数・区分が変わった場合だけ残す
+async function recordHistory(cards) {
+  const d = today();
+  const changed = [];
+  for (const c of cards) {
+    if (c.deleted || !c.market) continue;
+    const rec = state.history.get(c.id);
+    const last = lastPoint(rec);
+    const p = marketUnit(c);
+    // 取得できなかったときは直前の評価額を引き継ぐ。ただし別のカードに直した場合は、前のカードの評価額を残さない
+    if (p === null && (!last || last.p === null || rec.sig === c.market.sig)) continue;
+    const pt = { p, q: qty(c), ...(c.status === 'wish' ? { w: 1 } : {}) };
+    const same = last && last.p === pt.p && last.q === pt.q && !!last.w === !!pt.w;
+    if (same && (rec.points[d] || localDay(c.market.at) !== d)) continue;
+    changed.push({ id: c.id, sig: c.market.sig || '', points: { ...rec?.points, [d]: pt }, updatedAt: nowIso() });
+  }
+  if (!changed.length) return;
+  await db.putMany('history', changed);
+  changed.forEach((r) => state.history.set(r.id, r));
+}
+
+// 履歴のマージ: 両方の日付の点を合わせ、同じ日は新しい方を採用する
+function mergeHistory(local, remote) {
+  const map = new Map(local.map((r) => [r.id, r]));
+  for (const r of remote || []) {
+    const l = map.get(r.id);
+    if (!l) { map.set(r.id, r); continue; }
+    const [old, cur] = String(r.updatedAt || '') > String(l.updatedAt || '') ? [l, r] : [r, l];
+    map.set(r.id, { ...cur, points: { ...old.points, ...cur.points } });
+  }
+  return [...map.values()];
+}
+
+// 相場総額の推移。各日の時点で最後に分かっている評価額を合計する（削除したカードは削除した日まで含める）
+function totalSeries() {
+  const events = [];
+  for (const c of state.cards) {
+    const rec = state.history.get(c.id);
+    if (!rec) continue;
+    for (const [d, pt] of Object.entries(rec.points)) events.push([d, c.id, pt.w || pt.p === null ? null : pt.p * pt.q]);
+    if (c.deleted) events.push([localDay(c.updatedAt), c.id, null]);
+  }
+  events.sort((a, b) => a[0].localeCompare(b[0])); // 同じ日は追加順のまま（削除が最後）
+  const now = new Map();
+  const points = [];
+  let total = 0;
+  events.forEach(([d, id, v], i) => {
+    total += (v ?? 0) - (now.get(id) ?? 0);
+    if (v === null) now.delete(id); else now.set(id, v);
+    if (events[i + 1]?.[0] !== d) points.push({ d, x: dayMs(d), y: total, note: `${now.size}種類` });
+  });
+  // 所持カードの評価額が付く前（ほしいものだけの日など）は除く
+  const first = points.findIndex((p) => p.y > 0);
+  return first < 0 ? [] : points.slice(first);
+}
+
+const cardSeries = (id) => Object.entries(state.history.get(id)?.points || {})
+  .filter(([, pt]) => pt.p !== null).sort(([a], [b]) => a.localeCompare(b)).map(([d, pt]) => ({ d, x: dayMs(d), y: pt.p }));
+
+// 評価額の推移（グラフ・期間中の変化・表）
+function historyHtml(points, name, height) {
+  if (!points.length) return '<p class="muted small">相場を取得すると、ここに推移が表示されます。</p>';
+  const first = points[0];
+  const last = points[points.length - 1];
+  if (points.length < 2) return `<p class="muted small">${esc(first.d)} に ${yen(first.y)} を記録しました。次に相場を取得した日からグラフになります。</p>`;
+  const diff = last.y - first.y;
+  const sign = diff >= 0 ? '+' : '';
+  return `<p class="small">${esc(first.d)} から <span class="${diff >= 0 ? 'up' : 'down'}">${sign}${yen(diff)}${first.y > 0 ? `（${sign}${((diff / first.y) * 100).toFixed(1)}%）` : ''}</span></p>
+    ${chartHtml([{ name, color: 'var(--accent)', points }], { zero: false, height })}
+    <details class="small"><summary>表で見る</summary><div class="hist-table"><table class="table psa-table"><thead><tr><th>日付</th><th class="r">${esc(name)}</th></tr></thead>
+      <tbody>${[...points].reverse().map((p) => `<tr><td>${esc(p.d)}</td><td class="r num">${yen(p.y)}</td></tr>`).join('')}</tbody></table></div></details>`;
+}
+
 // ================= 永続化 =================
 
 async function saveCard(card) {
@@ -374,6 +457,7 @@ async function saveCard(card) {
   await db.put('cards', card);
   const i = state.cards.findIndex((c) => c.id === card.id);
   if (i >= 0) state.cards[i] = card; else state.cards.push(card);
+  await recordHistory([card]);
   markDirty();
 }
 
@@ -384,6 +468,7 @@ async function saveCards(cards) {
   const map = new Map(state.cards.map((c) => [c.id, c]));
   cards.forEach((c) => map.set(c.id, c));
   state.cards = [...map.values()];
+  await recordHistory(cards);
   markDirty();
 }
 
@@ -512,6 +597,7 @@ async function buildBackup() {
     cards: state.cards,
     sets: state.sets,
     photos: await db.getAll('photos'),
+    history: [...state.history.values()],
     processedMails: [...state.processed],
     settings,
   };
@@ -557,12 +643,21 @@ async function applyBackup(data, mode) {
   await db.putMany('sets', sets);
   await db.clear('photos');
   await db.putMany('photos', photos);
+  // 履歴のない旧バックアップで復元したときは、端末にある履歴を残す
+  const history = mode === 'replace' && data.history ? data.history : mergeHistory([...state.history.values()], data.history);
+  await db.clear('history');
+  await db.putMany('history', history);
+  state.history = new Map(history.map((r) => [r.id, r]));
   await saveProcessed();
   state.cards = cards;
   state.sets = sets;
+  await seedHistory();
   await migrateCards(); // 旧形式（version 1）のバックアップにも対応
   render();
 }
+
+// 履歴がまだないカードは、保存済みの相場を今日の評価額として記録する（履歴を付け始める前からあるカード用）
+const seedHistory = () => recordHistory(live().filter((c) => !state.history.has(c.id)));
 
 let autoTimer = null;
 function markDirty() {
@@ -1085,6 +1180,7 @@ function viewDashboard() {
       <div class="stat"><span class="label">状態チェック済み</span><span class="val">${checked} / ${ownedCards.length}</span><span class="muted small">カードのみ</span></div>
       <div class="stat"><span class="label">ほしいもの</span><span class="val">${live('wish').length}件</span></div>
     </section>
+    <section class="panel"><h2>相場総額の推移</h2>${historyHtml(totalSeries(), '相場総額')}</section>
     <div class="two-col">
       <section class="panel"><h2>状態評価の内訳</h2><ul class="dist">
         ${dist.map(([k, l, n]) => distRow(k, l.replace(/^.（|）$/g, ''), n, k)).join('')}
@@ -1098,10 +1194,11 @@ function viewDashboard() {
       <div class="panel-head"><h2>相場（販売価格ベース）</h2>
         <div class="row" style="margin:0">
           <button class="btn small" data-action="market-all">相場を更新</button>
-          <button class="btn small ghost" data-action="market-all" data-force="1" title="24時間以内に取得済みのカードも取り直す">すべて取り直す</button>
+          <button class="btn small ghost" data-action="market-full" title="取得済みのカードも、ほしいものも含めてすべて取り直す">すべて取り直す</button>
         </div></div>
       <p class="muted small">カードラッシュ（見つからないときは晴れる屋2）から同じカードの状態別・鑑定別の販売価格をまとめて取得しておき、手持ちの状態に合わせてアプリ内で相場を計算します（状態や鑑定を変えても取り直しは不要）。鑑定品ではないカードは総合評価 S・A＝通常（無印）、B＝状態A-、C＝状態B、D＝状態C の販売価格（未評価は欠陥チェックから判断）。PSA 鑑定品は PSA10 の価格 × グレード別の割合です。該当する商品がなく換算・割合で計算した相場には「推定」が付きます。
         ${lastAt ? `最終更新 ${esc(new Date(lastAt).toLocaleString('ja-JP', { dateStyle: 'short', timeStyle: 'short' }))}。` : ''}
+        ${esc(nextFullText())}
         ${failed ? `<button class="link" data-action="filter-cond" data-cond="market-error">取得できなかったカード ${failed}件</button>（カードラッシュで照合して番号・型番を入れると取得できます）` : ''}</p>
       ${topMarket.length ? `<ol class="rank">${topMarket.map((c) => `<li><button class="rank-row" data-action="open-card" data-id="${c.id}">
         <span class="rank-name">${esc(title(c))}${marketCheck(c) ? ' <span class="badge warn">要確認</span>' : ''}<small>${esc(marketCheck(c) || marketResult(c).basis)}</small></span>
@@ -1715,6 +1812,8 @@ function viewSettings() {
       <label class="fld inline"><span>目安の幅のどこを使うか</span>
         <select data-setting="psaPos">${Object.entries(MK.PSA_POS_LABEL).map(([v, l]) => opt(v, l, s.psaPos)).join('')}</select></label>
       <p class="muted small">変更はすぐに相場へ反映されます（取り直しは不要です）。</p>
+      <label class="check"><input type="checkbox" data-setting="autoMarket" ${s.autoMarket ? 'checked' : ''}> 週に1回、すべてのカードの相場を自動で取り直す</label>
+      <p class="muted small">拡張機能を入れた PC版 Chrome でこのアプリを開いている間に取り直します。前回から7日以上たっていれば、開いたときに始まります。${esc(nextFullText())}</p>
       <label class="fld inline"><span>売却概算 = カードラッシュ売値（相場）の</span>
         <input type="number" min="1" max="100" step="1" data-setting="sellRate" value="${esc(sellPct())}" style="width:80px"><span>%</span></label>
     </section>
@@ -1916,25 +2015,43 @@ async function fetchHareruya2(target, q) {
   }
 }
 
+// 取得した相場を最新のカードに反映する（取得中に編集・削除されていても、その内容を上書きしない）
+async function applyMarket(id, market) {
+  const latest = state.cards.find((x) => x.id === id && !x.deleted);
+  if (!latest) return null;
+  const old = latest.market;
+  // アクセス制限などで一時的に取れなかっただけなら、前回の価格一覧を残して次回に取り直す
+  if (market.error && market.retry && old?.quotes && old.sig === market.sig) return { card: latest, kept: true };
+  const c = { ...latest, market };
+  if (!c.setCode && market.model) {
+    // 型番欄が空なら照合で分かった型番を入れる（発売年の判定にも使う）。
+    // 取得中にカードを直していなければ、型番が入っただけで「カードが変わった」と扱われないよう照合条件も合わせる
+    const unchanged = market.sig === marketSig(latest);
+    c.setCode = market.model;
+    if (unchanged) c.market = { ...market, sig: marketSig(c) };
+  }
+  await saveCard(c);
+  return { card: c, kept: false };
+}
+
 async function updateMarket(cards, { force = false, onDone = null } = {}) {
-  if (state.marketRun) { toast('相場を更新中です'); return; }
+  if (state.marketRun) { toast('相場を更新中です'); return null; }
   const v = await CR.ping();
   if (verNum(v) < verNum('1.1.0')) throw new Error(`カードラッシュ連携の拡張機能（v${v}）が古いため価格を取得できません。chrome://extensions で拡張機能を更新してください`);
   // 24時間以内に取得済みで、カード自体（名前・番号など）も変わっていないものは飛ばす。旧形式のデータは取り直す
   const todo = cards.filter((c) => force || marketNeedsFetch(c));
-  if (!todo.length) { toast('すべて24時間以内に取得済みです（「すべて取り直す」で再取得できます）'); return; }
+  if (!todo.length) { toast('すべて24時間以内に取得済みです（「すべて取り直す」で再取得できます）'); return null; }
   const run = { done: 0, total: todo.length, ok: 0, ng: 0, stop: false };
   state.marketRun = run;
   renderMarketStatus();
   try {
     for (const c0 of todo) {
       if (run.stop) break;
-      const c = structuredClone(state.cards.find((x) => x.id === c0.id) || c0);
-      c.market = await fetchMarket(c);
-      if (!c.setCode && c.market.model) c.setCode = c.market.model; // 型番欄が空なら照合で分かった型番を入れる
-      await saveCard(c); // 1件ずつ保存（途中で止めても取得分は残る）
+      const cur = state.cards.find((x) => x.id === c0.id && !x.deleted);
+      // 1件ずつ保存（途中で止めても取得分は残る）
+      const r = cur ? await applyMarket(cur.id, await fetchMarket(cur)) : null;
       run.done++;
-      if (marketUnit(c) === null) run.ng++; else run.ok++;
+      if (r) { if (r.kept || marketUnit(r.card) === null) run.ng++; else run.ok++; }
       renderMarketStatus();
       await sleep(300);
     }
@@ -1943,8 +2060,59 @@ async function updateMarket(cards, { force = false, onDone = null } = {}) {
   } finally {
     state.marketRun = null;
     renderMarketStatus();
-    refreshView();
+    // 自動の取り直しが入力中に終わっても、入力欄を描き直して消さない
+    if (!(isTyping(document.activeElement) && $('#main').contains(document.activeElement))) refreshView();
   }
+  return run;
+}
+
+// ---------- 週に1回、すべてのカードの相場を取り直す ----------
+// 開始日時を記録し、それより前に取得したカードを対象にする。途中で閉じても、次に開いたときに残りから続ける
+
+const FULL_DAYS = 7;
+let fullStopped = false; // 「中止」したら、次にアプリを開くまで自動では再開しない
+
+const fullDue = (cy) => !cy || dayMs(today()) - dayMs(localDay(cy.start)) >= FULL_DAYS * 86_400_000 - 3_600_000; // 夏時間のずれを許容
+
+function nextFullText() {
+  if (!state.settings.autoMarket) return '週1回の自動の取り直しはオフです。';
+  const cy = state.marketCycle;
+  if (fullDue(cy) || !cy.done) return '週1回の取り直しがまだ終わっていません（拡張機能を入れた PC版 Chrome で開くと行います）。';
+  const d = new Date(cy.start);
+  d.setDate(d.getDate() + FULL_DAYS);
+  return `次回の自動の取り直しは ${d.toLocaleDateString('ja-JP')} 以降です。`;
+}
+
+async function runFullMarket({ restart = false } = {}) {
+  const saveCycle = async (cy) => { state.marketCycle = cy; await db.put('meta', { key: 'marketCycle', ...cy }); };
+  const work = async () => {
+    // 別のタブで済んでいる場合があるので、保存済みの記録を見る
+    const saved = await db.get('meta', 'marketCycle');
+    if (saved) state.marketCycle = { start: saved.start, done: saved.done };
+    if (!restart && !fullDue(state.marketCycle) && state.marketCycle.done) return;
+    if (restart || fullDue(state.marketCycle)) await saveCycle({ start: nowIso(), done: false });
+    const { start } = state.marketCycle;
+    const rest = () => live().filter((c) => c.name && String(c.market?.at || '') < start);
+    if (rest().length) {
+      const run = await updateMarket(rest(), { force: true });
+      if (run?.stop) fullStopped = true;
+    }
+    if (!rest().length) { await saveCycle({ start, done: true }); if (state.view === 'dashboard') refreshView(); }
+  };
+  // 複数のタブで同時に取り直さない
+  if (!navigator.locks) return work();
+  return navigator.locks.request('tcg-market-full', { ifAvailable: true }, (lock) => {
+    if (lock) return work();
+    if (restart) toast('別のタブで相場を取り直しています');
+    return undefined;
+  });
+}
+
+async function checkWeekly() {
+  if (!state.settings.autoMarket || fullStopped || state.marketRun || marketWorking || !live().length) return;
+  if (!fullDue(state.marketCycle) && state.marketCycle.done) return;
+  try { await CR.ping(); } catch { return; } // 拡張機能がない環境（スマホなど）では何もしない
+  await guard(runFullMarket)();
 }
 
 // 発売年が不明なカードをカードラッシュで照合し、商品の型番から発売年を調べる
@@ -1997,13 +2165,8 @@ async function processMarketQueue() {
       if (c0 && marketNeedsFetch(c0)) {
         try {
           const market = await fetchMarket(c0);
-          // 取得中に編集・保存されていても、最新のカードに相場だけを反映する
-          const latest = state.cards.find((x) => x.id === id && !x.deleted);
-          if (latest) {
-            // 型番欄が空なら照合で分かった型番を入れる（発売年の判定にも使う）
-            await saveCard({ ...latest, market, ...(!latest.setCode && market.model ? { setCode: market.model } : {}) });
-            onMarketFetched(id, market);
-          }
+          const r = await applyMarket(id, market);
+          if (r) onMarketFetched(id, r.card.market);
         } catch (e) {
           toast(`「${title(c0)}」の相場を取得できませんでした: ${e.message}`, 'error');
         }
@@ -2064,6 +2227,7 @@ function marketSectionHtml(c) {
                ${marketCheck(c) ? `<p class="notice small">${esc(marketCheck(c))}。参照先の商品が手持ちのカードと同じか確認してください。違う場合は「🔎 カードラッシュから取得」で正しい商品を選び、相場を取り直してください。</p>` : ''}
                <p class="small">${esc(r.basis)}</p>
                <p class="muted small">参照: <a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.listing)}</a>${m.quotes ? `（同じカードの販売 ${m.quotes.length}件から計算）` : ''}</p>`}
+        ${state.history.has(c.id) ? `<h3>評価額の推移（1${isBox(c) ? '個' : '枚'}あたり）</h3>${historyHtml(cardSeries(c.id), '評価額', 180)}` : ''}
         ${m?.log?.length ? `<details class="small market-log"><summary>取得の詳細</summary><pre>${esc(m.log.join(String.fromCharCode(10)))}</pre></details>` : ''}
         ${m ? `<p class="muted small">取得 ${esc(new Date(m.at).toLocaleString('ja-JP', { dateStyle: 'short', timeStyle: 'short' }))}${stale ? ' ・ <strong>カード名・番号などが変わったため取り直してください</strong>' : m.quotes ? ' ・ 状態・鑑定を変えるとその場で再計算されます' : ' ・ <strong>古い形式のため取り直すと状態の変更に自動で追従します</strong>'}</p>` : ''}
       </section>`;
@@ -2456,7 +2620,13 @@ const actions = {
       toast(state.editing.market.error ? '相場を取得できませんでした' : '相場を取得しました。保存すると反映されます', state.editing.market.error ? 'error' : 'ok');
     } finally { el.disabled = false; }
   },
-  'market-all': (el) => updateMarket(live(el.dataset.scope || 'owned'), { force: !!el.dataset.force }),
+  'market-all': (el) => updateMarket(live(el.dataset.scope || 'owned')),
+  'market-full': async () => {
+    if (state.marketRun) { toast('相場を更新中です'); return; }
+    await CR.ping(); // 拡張機能がなければ、週1の記録を変えずにここで止める
+    fullStopped = false;
+    await runFullMarket({ restart: true });
+  },
   'year-lookup': () => lookupYears(state.resultIds.map((id) => state.cards.find((c) => c.id === id)).filter(Boolean)),
   'year-selected': () => lookupYears(live().filter((c) => state.selected.has(c.id))),
   'market-selected': () => updateMarket(live('owned').filter((c) => state.selected.has(c.id)), { force: true }),
@@ -2635,7 +2805,7 @@ const actions = {
   wipe: async () => {
     if (!confirm('この端末のカード・セット・取込履歴をすべて削除します。バックアップは削除されません。よろしいですか？')) return;
     if (prompt('確認のため「削除」と入力してください') !== '削除') return;
-    await Promise.all([db.clear('cards'), db.clear('sets'), db.clear('meta'), db.clear('photos')]);
+    await Promise.all([db.clear('cards'), db.clear('sets'), db.clear('meta'), db.clear('photos'), db.clear('history')]);
     Object.assign(state, { cards: [], sets: [], processed: new Set(), candidates: [], localHandle: null, dirty: false });
     render();
     toast('すべて削除しました');
@@ -2734,7 +2904,8 @@ document.addEventListener('change', (e) => {
     state.settings[k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? num(el.value) : el.value.trim();
     saveSettings();
     if (k === 'clientId' && state.settings.clientId) G.loadGis().catch(() => {});
-    if (['clientId', 'autoDrive', 'psaPos', 'sellRate', 'gradeFee'].includes(k)) render();
+    if (['clientId', 'autoDrive', 'psaPos', 'sellRate', 'gradeFee', 'autoMarket'].includes(k)) render();
+    if (k === 'autoMarket' && el.checked) { fullStopped = false; checkWeekly(); }
     return;
   }
   if (el.dataset.source !== undefined) {
@@ -2820,13 +2991,17 @@ async function init() {
   const keys = new Set(state.settings.sources.map((s) => s.key));
   P.DEFAULT_SOURCES.forEach((s) => { if (!keys.has(s.key)) state.settings.sources.push({ ...s }); });
 
-  const [cards, sets, processed, handle] = await Promise.all([
+  const [cards, sets, processed, handle, history, cycle] = await Promise.all([
     db.getAll('cards'), db.getAll('sets'), db.get('meta', 'processedMails'), db.get('meta', 'localHandle'),
+    db.getAll('history'), db.get('meta', 'marketCycle'),
   ]);
   state.cards = cards || [];
   state.sets = sets || [];
   state.processed = new Set(processed?.ids || []);
   state.localHandle = handle?.handle || null;
+  state.history = new Map((history || []).map((r) => [r.id, r]));
+  state.marketCycle = cycle ? { start: cycle.start, done: cycle.done } : null;
+  await seedHistory();
   render();
   // 旧形式データの移行（写真の分離・サムネイル作成）は表示後に行う
   if (await migrateCards()) refreshView();
@@ -2850,6 +3025,10 @@ async function init() {
   }
   // 永続ストレージを要求（ブラウザによる自動削除を防ぐ）
   navigator.storage?.persist?.().catch(() => {});
+
+  // 週1の相場の取り直し: 開いたときと、開いたままの間は1時間ごとに確認する
+  checkWeekly();
+  setInterval(checkWeekly, 60 * 60 * 1000);
 }
 
 init().catch((e) => { console.error(e); toast(`起動に失敗しました: ${e.message}`, 'error'); });

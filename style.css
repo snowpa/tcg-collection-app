@@ -267,6 +267,20 @@ img.broken { display: none; }
 .chart { width: 100%; height: auto; display: block; }
 .chart .gl { stroke: var(--border); stroke-width: 1; }
 .chart .axis { fill: var(--muted); font-size: 11px; }
+/* スマホではグラフ全体が縮むので、軸の文字を大きくして読めるようにする */
+@media (max-width: 600px) { .chart .axis { font-size: 18px; } }
+.chart .cross { stroke: var(--line2); stroke-width: 1; }
+.chart .cross[hidden] { display: none; }
+.chart .hit { opacity: 0; stroke: var(--surface); stroke-width: 2; }
+.chart .hit.on { opacity: 1; }
+.chart-wrap { position: relative; touch-action: pan-y; }
+.chart-tip {
+  position: absolute; top: 8px; pointer-events: none; white-space: pre; z-index: 1;
+  background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+  padding: 5px 9px; box-shadow: var(--shadow); font-size: .78rem; font-variant-numeric: tabular-nums;
+}
+.chart-tip[hidden] { display: none; }
+.hist-table { max-height: 260px; overflow: auto; margin-top: 6px; }
 .legend { display: flex; gap: 14px; font-size: .78rem; color: var(--muted); margin-top: 4px; }
 .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
 
